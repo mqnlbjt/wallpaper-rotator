@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Rotator
+Comment=Auto-rotate GNOME wallpaper from API
+Exec=sh -lc "$HOME/.local/bin/wallpaper-rotator"
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Categories=Settings;DesktopSettings;Utility;
+StartupNotify=false
