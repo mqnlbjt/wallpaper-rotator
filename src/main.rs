@@ -11,7 +11,7 @@ use dirs::{config_dir, data_local_dir};
 use glib::{Continue, MainContext, Priority, Sender, SourceId};
 use gtk::prelude::*;
 use gtk::{Button, CheckButton, FileChooserAction, FileChooserButton, Grid, Label, Menu, MenuItem,
-          SpinButton, Window, WindowType};
+          ScrolledWindow, SpinButton, TextView, Window, WindowType};
 use libappindicator::{AppIndicator, AppIndicatorStatus};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use rand::Rng;
@@ -40,6 +40,10 @@ struct Config {
     interval_minutes: u32,
     keep_n: usize,
     save_dir: PathBuf,
+    #[serde(default)]
+    favorites_dir: PathBuf,
+    #[serde(default = "default_favorites_weight")]
+    favorites_weight: u32,
     auto_start: bool,
 }
 
@@ -55,11 +59,14 @@ struct AppState {
     timer_id: Option<SourceId>,
     running: bool,
     toggle_item: Option<MenuItem>,
+    last_wallpaper: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 enum UiMessage {
     TriggerNext,
+    WallpaperUpdated(PathBuf),
+    WallpaperFailed(String),
 }
 
 fn main() {
@@ -82,15 +89,25 @@ fn main() {
         timer_id: None,
         running: false,
         toggle_item: None,
+        last_wallpaper: None,
     }));
 
     let (sender, receiver) = MainContext::channel::<UiMessage>(Priority::default());
 
     {
         let state = state.clone();
+        let sender = sender.clone();
         receiver.attach(None, move |msg| {
             match msg {
-                UiMessage::TriggerNext => trigger_next(state.clone()),
+                UiMessage::TriggerNext => trigger_next(state.clone(), sender.clone()),
+                UiMessage::WallpaperUpdated(path) => {
+                    let mut st = state.borrow_mut();
+                    st.last_wallpaper = Some(path);
+                }
+                UiMessage::WallpaperFailed(err) => {
+                    eprintln!("Wallpaper update failed: {}", err);
+                    show_warning(&format!("Wallpaper update failed: {}", err));
+                }
             }
             Continue(true)
         });
@@ -119,11 +136,21 @@ fn build_menu(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>) -> Menu {
     let item_next = MenuItem::with_label("Next");
     {
         let state = state.clone();
+        let sender = sender.clone();
         item_next.connect_activate(move |_| {
-            trigger_next(state.clone());
+            trigger_next(state.clone(), sender.clone());
         });
     }
     menu.append(&item_next);
+
+    let item_fav = MenuItem::with_label("❤ Favorite");
+    {
+        let state = state.clone();
+        item_fav.connect_activate(move |_| {
+            favorite_current(state.clone());
+        });
+    }
+    menu.append(&item_fav);
 
     let item_toggle = MenuItem::with_label("Pause");
     {
@@ -176,7 +203,7 @@ fn build_menu(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>) -> Menu {
 fn open_settings_window(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>) {
     let window = Window::new(WindowType::Toplevel);
     window.set_title("Wallpaper Rotator Settings");
-    window.set_default_size(520, 240);
+    window.set_default_size(640, 360);
 
     let grid = Grid::new();
     grid.set_margin_top(12);
@@ -188,10 +215,13 @@ fn open_settings_window(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>)
 
     let api_label = Label::new(Some("Sources (one per line: URL [weight])"));
     api_label.set_halign(gtk::Align::Start);
-    let api_entry = gtk::TextView::new();
+    let api_entry = TextView::new();
     api_entry.set_monospace(true);
     api_entry.set_wrap_mode(gtk::WrapMode::Char);
     api_entry.set_size_request(360, 120);
+    let api_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+    api_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    api_scroll.add(&api_entry);
 
     let interval_label = Label::new(Some("Interval (minutes)"));
     interval_label.set_halign(gtk::Align::Start);
@@ -201,9 +231,17 @@ fn open_settings_window(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>)
     keep_label.set_halign(gtk::Align::Start);
     let keep_spin = SpinButton::with_range(1.0, 1000.0, 1.0);
 
+    let fav_weight_label = Label::new(Some("Favorites weight"));
+    fav_weight_label.set_halign(gtk::Align::Start);
+    let fav_weight_spin = SpinButton::with_range(0.0, 1000.0, 1.0);
+
     let dir_label = Label::new(Some("Save directory"));
     dir_label.set_halign(gtk::Align::Start);
     let dir_chooser = FileChooserButton::new("Select folder", FileChooserAction::SelectFolder);
+
+    let fav_dir_label = Label::new(Some("Favorites directory"));
+    fav_dir_label.set_halign(gtk::Align::Start);
+    let fav_dir_chooser = FileChooserButton::new("Select folder", FileChooserAction::SelectFolder);
 
     let auto_check = CheckButton::with_label("Auto-start rotation");
 
@@ -218,24 +256,32 @@ fn open_settings_window(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>)
         }
         interval_spin.set_value(st.config.interval_minutes as f64);
         keep_spin.set_value(st.config.keep_n as f64);
+        fav_weight_spin.set_value(st.config.favorites_weight as f64);
         auto_check.set_active(st.config.auto_start);
         if st.config.save_dir.exists() {
             dir_chooser.set_filename(&st.config.save_dir);
         }
+        if st.config.favorites_dir.exists() {
+            fav_dir_chooser.set_filename(&st.config.favorites_dir);
+        }
     }
 
     grid.attach(&api_label, 0, 0, 1, 1);
-    grid.attach(&api_entry, 1, 0, 1, 1);
+    grid.attach(&api_scroll, 1, 0, 1, 1);
     grid.attach(&interval_label, 0, 1, 1, 1);
     grid.attach(&interval_spin, 1, 1, 1, 1);
     grid.attach(&keep_label, 0, 2, 1, 1);
     grid.attach(&keep_spin, 1, 2, 1, 1);
-    grid.attach(&dir_label, 0, 3, 1, 1);
-    grid.attach(&dir_chooser, 1, 3, 1, 1);
-    grid.attach(&auto_check, 1, 4, 1, 1);
+    grid.attach(&fav_weight_label, 0, 3, 1, 1);
+    grid.attach(&fav_weight_spin, 1, 3, 1, 1);
+    grid.attach(&dir_label, 0, 4, 1, 1);
+    grid.attach(&dir_chooser, 1, 4, 1, 1);
+    grid.attach(&fav_dir_label, 0, 5, 1, 1);
+    grid.attach(&fav_dir_chooser, 1, 5, 1, 1);
+    grid.attach(&auto_check, 1, 6, 1, 1);
 
-    grid.attach(&button_save, 0, 5, 1, 1);
-    grid.attach(&button_cancel, 1, 5, 1, 1);
+    grid.attach(&button_save, 0, 7, 1, 1);
+    grid.attach(&button_cancel, 1, 7, 1, 1);
 
     window.add(&grid);
 
@@ -268,9 +314,13 @@ fn open_settings_window(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>)
                 .unwrap_or_default();
             let interval_minutes = interval_spin.value_as_int().max(1) as u32;
             let keep_n = keep_spin.value_as_int().max(1) as usize;
+            let favorites_weight = fav_weight_spin.value_as_int().max(0) as u32;
             let save_dir = dir_chooser
                 .filename()
                 .unwrap_or_else(|| default_save_dir());
+            let favorites_dir = fav_dir_chooser
+                .filename()
+                .unwrap_or_else(|| default_favorites_dir(&save_dir));
             let auto_start = auto_check.is_active();
 
             let new_config = Config {
@@ -279,6 +329,8 @@ fn open_settings_window(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>)
                 interval_minutes,
                 keep_n,
                 save_dir,
+                favorites_dir,
+                favorites_weight,
                 auto_start,
             };
 
@@ -308,7 +360,7 @@ fn open_settings_window(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>)
     window.show_all();
 }
 
-fn trigger_next(state: Rc<RefCell<AppState>>) {
+fn trigger_next(state: Rc<RefCell<AppState>>, sender: Sender<UiMessage>) {
     let config = {
         let st = state.borrow();
         st.config.clone()
@@ -321,11 +373,19 @@ fn trigger_next(state: Rc<RefCell<AppState>>) {
 
     thread::spawn(move || {
         if let Some(source) = pick_source(&config) {
-            if let Err(err) = fetch_and_set(&config, &source.url) {
-                eprintln!("Wallpaper update failed: {}", err);
+            let result = match source {
+                PickedSource::Remote(url) => fetch_and_set(&config, &url),
+                PickedSource::Local(path) => set_local_wallpaper(&path),
+            };
+
+            match result {
+                Ok(path) => {
+                    let _ = sender.send(UiMessage::WallpaperUpdated(path));
+                }
+                Err(err) => {
+                    let _ = sender.send(UiMessage::WallpaperFailed(err));
+                }
             }
-        } else {
-            eprintln!("No valid sources configured");
         }
     });
 }
@@ -404,6 +464,14 @@ fn fetch_and_set(config: &Config, url: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn set_local_wallpaper(path: &Path) -> Result<PathBuf, String> {
+    if !path.exists() {
+        return Err("Favorite file does not exist".to_string());
+    }
+    set_wallpaper(path).map_err(|e| e.to_string())?;
+    Ok(path.to_path_buf())
+}
+
 fn set_wallpaper(path: &Path) -> io::Result<()> {
     let uri = file_uri(path);
     let status = Command::new("gsettings")
@@ -469,7 +537,7 @@ fn load_config() -> io::Result<Config> {
 
     let content = fs::read_to_string(&path)?;
     let cfg: Config = toml::from_str(&content).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    Ok(cfg)
+    Ok(normalize_config(cfg))
 }
 
 fn save_config(config: &Config) -> io::Result<()> {
@@ -497,13 +565,24 @@ fn default_save_dir() -> PathBuf {
         .join("wallpapers")
 }
 
+fn default_favorites_dir(save_dir: &Path) -> PathBuf {
+    save_dir.join("favorites")
+}
+
+fn default_favorites_weight() -> u32 {
+    1
+}
+
 fn default_config() -> Config {
+    let save_dir = default_save_dir();
     Config {
         sources: Vec::new(),
         api_url: String::new(),
         interval_minutes: 30,
         keep_n: 5,
-        save_dir: default_save_dir(),
+        save_dir: save_dir.clone(),
+        favorites_dir: default_favorites_dir(&save_dir),
+        favorites_weight: default_favorites_weight(),
         auto_start: true,
     }
 }
@@ -536,6 +615,22 @@ fn show_warning(message: &str) {
     }
 }
 
+fn normalize_config(mut cfg: Config) -> Config {
+    if cfg.save_dir.as_os_str().is_empty() {
+        cfg.save_dir = default_save_dir();
+    }
+    if cfg.favorites_dir.as_os_str().is_empty() {
+        cfg.favorites_dir = default_favorites_dir(&cfg.save_dir);
+    }
+    if cfg.keep_n == 0 {
+        cfg.keep_n = 1;
+    }
+    if cfg.interval_minutes == 0 {
+        cfg.interval_minutes = 1;
+    }
+    cfg
+}
+
 fn has_any_source(config: &Config) -> bool {
     if !config.sources.is_empty() {
         return config
@@ -543,39 +638,58 @@ fn has_any_source(config: &Config) -> bool {
             .iter()
             .any(|s| !s.url.trim().is_empty() && s.weight > 0);
     }
-    !config.api_url.trim().is_empty()
+    if !config.api_url.trim().is_empty() {
+        return true;
+    }
+
+    has_favorites(config)
 }
 
-fn pick_source(config: &Config) -> Option<Source> {
+#[derive(Debug, Clone)]
+enum PickedSource {
+    Remote(String),
+    Local(PathBuf),
+}
+
+fn pick_source(config: &Config) -> Option<PickedSource> {
+    let mut choices: Vec<(PickedSource, u32)> = Vec::new();
+
     if !config.sources.is_empty() {
-        let mut total: u32 = 0;
-        for source in &config.sources {
-            if source.weight > 0 && !source.url.trim().is_empty() {
-                total = total.saturating_add(source.weight);
-            }
-        }
-        if total == 0 {
-            return None;
-        }
-        let mut rng = rand::thread_rng();
-        let mut roll = rng.gen_range(0..total);
         for source in &config.sources {
             if source.weight == 0 || source.url.trim().is_empty() {
                 continue;
             }
-            if roll < source.weight {
-                return Some(source.clone());
-            }
-            roll -= source.weight;
+            choices.push((PickedSource::Remote(source.url.clone()), source.weight));
         }
+    } else if !config.api_url.trim().is_empty() {
+        choices.push((PickedSource::Remote(config.api_url.clone()), 1));
+    }
+
+    if config.favorites_weight > 0 {
+        if let Some(path) = pick_favorite_file(&config.favorites_dir) {
+            choices.push((PickedSource::Local(path), config.favorites_weight));
+        }
+    }
+
+    if choices.is_empty() {
         return None;
     }
 
-    if !config.api_url.trim().is_empty() {
-        return Some(Source {
-            url: config.api_url.clone(),
-            weight: 1,
-        });
+    let total: u32 = choices
+        .iter()
+        .map(|(_, weight)| *weight)
+        .sum();
+    if total == 0 {
+        return None;
+    }
+
+    let mut rng = rand::thread_rng();
+    let mut roll = rng.gen_range(0..total);
+    for (choice, weight) in choices {
+        if roll < weight {
+            return Some(choice);
+        }
+        roll -= weight;
     }
 
     None
@@ -633,4 +747,75 @@ fn parse_sources(text: &str) -> Vec<Source> {
         });
     }
     sources
+}
+
+fn has_favorites(config: &Config) -> bool {
+    if config.favorites_weight == 0 {
+        return false;
+    }
+    if !config.favorites_dir.exists() {
+        return false;
+    }
+    match fs::read_dir(&config.favorites_dir) {
+        Ok(mut iter) => iter.any(|entry| entry.ok().map(|e| e.path().is_file()).unwrap_or(false)),
+        Err(_) => false,
+    }
+}
+
+fn pick_favorite_file(dir: &Path) -> Option<PathBuf> {
+    let mut files = Vec::new();
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let mut rng = rand::thread_rng();
+    let idx = rng.gen_range(0..files.len());
+    files.into_iter().nth(idx)
+}
+
+fn favorite_current(state: Rc<RefCell<AppState>>) {
+    let (current, config) = {
+        let st = state.borrow();
+        (st.last_wallpaper.clone(), st.config.clone())
+    };
+
+    let current = match current {
+        Some(path) => path,
+        None => {
+            show_warning("No current wallpaper to favorite.");
+            return;
+        }
+    };
+
+    if current.starts_with(&config.favorites_dir) {
+        show_warning("This wallpaper is already in Favorites.");
+        return;
+    }
+
+    if let Err(err) = fs::create_dir_all(&config.favorites_dir) {
+        show_warning(&format!("Failed to create favorites dir: {}", err));
+        return;
+    }
+
+    let file_name = current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("favorite-wallpaper");
+    let dest = config.favorites_dir.join(file_name);
+
+    if dest.exists() {
+        show_warning("Favorite already exists.");
+        return;
+    }
+
+    if let Err(err) = fs::copy(&current, &dest) {
+        show_warning(&format!("Failed to favorite wallpaper: {}", err));
+        return;
+    }
 }
